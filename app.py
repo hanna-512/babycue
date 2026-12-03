@@ -14,11 +14,9 @@ import io
 import os
 import random
 import subprocess
-import tarfile
 import tempfile
 import time
 import urllib.parse
-import urllib.request
 import wave
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -29,18 +27,30 @@ import librosa
 import numpy as np
 import pandas as pd
 import streamlit as st
-import tensorflow as tf
+import tensorflow_hub as hub
 
 # ---------------------------------------------------------------------------
-# Paths & Core AI Configuration
+# Paths & Core AI Configuration (Preserved)
 # ---------------------------------------------------------------------------
 BASE = Path(__file__).resolve().parent
 MODEL_PATH = BASE / "models" / "best_model.pkl"
 TELEMETRY_PATH = BASE / "logs" / "tester_feedback.csv"
-YAMNET_ARCHIVE_URL = "https://tfhub.dev/google/yamnet/1?tf-hub-format=compressed"
+YAMNET_URL = "https://tfhub.dev/google/yamnet/1"
 TARGET_SR = 16000
 MAX_FILE_MB = 10
 FFMPEG_EXE = imageio_ffmpeg.get_ffmpeg_exe()
+YAMNET_CRY_CLASS_INDICES = [19, 20]  # 19: "Crying, sobbing", 20: "Baby cry, infant cry"
+MIN_RAW_PEAK = 0.005
+MIN_RAW_RMS = 0.0015
+MIN_CRY_PEAK_SCORE = 0.15
+MIN_CRY_MEAN_SCORE = 0.05
+# AudioSet class indices in YAMNet for cry detection:
+# 19 = "Crying, sobbing", 20 = "Baby cry, infant cry"
+YAMNET_CRY_CLASS_INDICES = [19, 20]
+MIN_RAW_PEAK = 0.005
+MIN_RAW_RMS = 0.0015
+MIN_CRY_PEAK_SCORE = 0.15
+MIN_CRY_MEAN_SCORE = 0.05
 
 AGE_CATEGORIES = [
     "Newborn: 0–3 months",
@@ -59,6 +69,10 @@ CLASS_COLORS = {
     "Pain_Discomfort": "#765A63",
     "Sleepiness": "#DFB0BC",
 }
+
+
+class NoCryDetectedError(ValueError):
+    """Raised when the uploaded or recorded audio is silent or contains no infant cry."""
 
 
 def render_html(raw_html: str):
@@ -346,32 +360,9 @@ st.markdown(
 }}
 
 html, body, .stApp {{
-    color-scheme: light !important;
     background-color: var(--bg-ivory) !important;
     color: var(--charcoal) !important;
     font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, sans-serif !important;
-}}
-
-/* Force Light Surfaces on All Native Inputs, Dropdowns, Popovers & Labels (Overrides Mobile Dark Mode) */
-label, label p, .stSelectbox label p, .stTextInput label p, .stDateInput label p, .stAudioInput label p, .stFileUploader label p {{
-    color: var(--charcoal) !important;
-    font-weight: 600 !important;
-}}
-div[data-baseweb="select"] > div,
-div[data-baseweb="input"] > div,
-[data-testid="stPopover"] button,
-[data-testid="stPopoverButton"] {{
-    background-color: var(--white) !important;
-    color: var(--charcoal) !important;
-    border: 1px solid var(--border-soft) !important;
-}}
-div[data-baseweb="select"] span,
-div[data-baseweb="select"] svg,
-[data-testid="stPopover"] button p,
-[data-testid="stPopover"] button span,
-[data-testid="stPopover"] button svg {{
-    color: var(--charcoal) !important;
-    fill: var(--charcoal) !important;
 }}
 
 .block-container {{
@@ -380,28 +371,9 @@ div[data-baseweb="select"] svg,
     padding-bottom: 3.5rem;
 }}
 
+/* Keep top header transparent BUT ensure the collapsed-sidebar reopen button (>>) stays visible! */
 header[data-testid="stHeader"] {{
     background: transparent !important;
-}}
-[data-testid="stExpandSidebarButton"],
-[data-testid="collapsedControl"] {{
-    visibility: visible !important;
-    opacity: 1 !important;
-    background-color: var(--blush-soft) !important;
-    border: 1px solid var(--blush) !important;
-    border-radius: 12px !important;
-    color: var(--mauve) !important;
-}}
-[data-testid="stExpandSidebarButton"] svg,
-[data-testid="collapsedControl"] svg {{
-    color: var(--mauve) !important;
-    fill: var(--mauve) !important;
-}}
-
-@media (max-width: 768px) {{
-    .block-container {{
-        padding-top: 3.1rem !important;
-    }}
 }}
 [data-testid="stExpandSidebarButton"],
 [data-testid="collapsedControl"] {{
@@ -430,7 +402,7 @@ section[data-testid="stSidebar"] .block-container {{
     padding-right: 1.05rem;
 }}
 
-/* Sidebar Navigation Buttons with Base64 Lucide SVG Icons */
+/* Sidebar Navigation Buttons with Guaranteed Base64 Lucide SVG Icons */
 section[data-testid="stSidebar"] div[data-testid="stButton"] button {{
     width: 100% !important;
     justify-content: flex-start !important;
@@ -474,6 +446,7 @@ section[data-testid="stSidebar"] div[data-testid="stButton"] button p::before {{
     background-position: center;
     flex-shrink: 0;
 }}
+/* Map each sidebar navigation button (1..6) to its distinct Lucide SVG icon */
 section[data-testid="stSidebar"] div.stElementContainer:has(button):nth-of-type(2) button p::before {{
     background-image: url("{ICON_HOME_B64}");
 }}
@@ -698,28 +671,14 @@ div[data-testid="stProgress"] > div > div > div > div {{
 
 
 # ---------------------------------------------------------------------------
-# Backend AI Pipeline & Utilities (Loads YAMNet directly via tf.saved_model)
+# Backend AI Pipeline & Utilities
 # ---------------------------------------------------------------------------
 @st.cache_resource
 def load_ai_pipeline():
     if not MODEL_PATH.exists():
         return None, None
     classifier = joblib.load(MODEL_PATH)
-
-    yamnet_cache = Path(tempfile.gettempdir()) / "babycue_yamnet_savedmodel"
-    found_pb = list(yamnet_cache.rglob("saved_model.pb")) if yamnet_cache.exists() else []
-
-    if not found_pb:
-        yamnet_cache.mkdir(parents=True, exist_ok=True)
-        tgz_path = yamnet_cache / "yamnet.tar.gz"
-        urllib.request.urlretrieve(YAMNET_ARCHIVE_URL, str(tgz_path))
-        with tarfile.open(tgz_path, "r:gz") as tar:
-            tar.extractall(path=str(yamnet_cache))
-        if tgz_path.exists():
-            tgz_path.unlink()
-        found_pb = list(yamnet_cache.rglob("saved_model.pb"))
-
-    yamnet = tf.saved_model.load(str(found_pb[0].parent))
+    yamnet = hub.load(YAMNET_URL)
     return classifier, yamnet
 
 
@@ -758,27 +717,47 @@ def load_audio_standardized(audio_path, target_sr=TARGET_SR):
 
 
 def extract_live_yamnet_features(audio_path, yamnet):
-    """Matches Step 1 & Step 2 preprocessing and 2,048-D YAMNet embedding extraction."""
+    """
+    Validates non-silent energy & YAMNet infant-cry presence before extracting
+    2,048-D YAMNet embeddings for downstream cry classification.
+    """
     y = load_audio_standardized(audio_path, target_sr=TARGET_SR)
 
     raw_duration = len(y) / TARGET_SR
     if raw_duration > 30.0:
         raise ValueError(f"Audio is too long ({raw_duration:.1f}s). Please keep recordings under 30 seconds.")
 
-    peak = np.max(np.abs(y))
-    if peak > 0:
-        y = y / peak
+    # 1. Pre-normalization silence check (prevents amplifying empty room noise)
+    raw_peak = float(np.max(np.abs(y))) if len(y) > 0 else 0.0
+    raw_rms = float(np.sqrt(np.mean(np.square(y)))) if len(y) > 0 else 0.0
+    if raw_peak < MIN_RAW_PEAK or raw_rms < MIN_RAW_RMS:
+        raise NoCryDetectedError("Crying sound not detected, try again.")
 
+    # Normalize amplitude
+    y = y / raw_peak
+
+    # Trim leading/trailing silence
     y_trimmed, _ = librosa.effects.trim(y, top_db=28)
 
     if len(y_trimmed) < int(0.8 * TARGET_SR):
-        raise ValueError("Cry audio is too short or quiet (requires at least 0.8 seconds of clear cry sound).")
+        raise NoCryDetectedError("Crying sound not detected, try again.")
 
     y_float = y_trimmed.astype(np.float32)
     if len(y_float) < TARGET_SR:
         y_float = np.pad(y_float, (0, TARGET_SR - len(y_float)))
 
-    _, embeddings, _ = yamnet(y_float)
+    # 2. Run YAMNet and verify AudioSet cry scores before accepting clip
+    scores, embeddings, _ = yamnet(y_float)
+    scores_np = scores.numpy()
+
+    # Sum probabilities across AudioSet classes 19 ("Crying, sobbing") and 20 ("Baby cry, infant cry")
+    cry_frame_probs = np.sum(scores_np[:, YAMNET_CRY_CLASS_INDICES], axis=1)
+    max_cry_prob = float(np.max(cry_frame_probs))
+    mean_cry_prob = float(np.mean(cry_frame_probs))
+
+    if max_cry_prob < MIN_CRY_PEAK_SCORE and mean_cry_prob < MIN_CRY_MEAN_SCORE:
+        raise NoCryDetectedError("Crying sound not detected, try again.")
+
     emb_np = embeddings.numpy()
     feature_vec = np.concatenate([np.mean(emb_np, axis=0), np.max(emb_np, axis=0)]).astype(np.float64)
 
@@ -1049,7 +1028,7 @@ with st.sidebar:
 
 
 # ---------------------------------------------------------------------------
-# Top Utility Bar with Interactive Baby Profile Popover
+# Top Utility Bar with Interactive Baby Profile Popover (Optional Name + Bday + 4 Categories)
 # ---------------------------------------------------------------------------
 top_l, top_r = st.columns([2.8, 1.7], vertical_alignment="center")
 with top_l:
@@ -1137,7 +1116,7 @@ if st.session_state["nav"] == "Home":
     render_html("<div style='height:8px;'></div>")
 
     if model is None or yamnet_model is None:
-        st.error("Trained model artifact not found at 'models/best_model.pkl'. Please ensure models/best_model.pkl is uploaded.")
+        st.error("Trained model artifact not found at 'models/best_model.pkl'. Please run 'python src/train_model.py' first.")
         st.stop()
 
     main_left, main_right = st.columns([1.65, 1.15], gap="large")
@@ -1250,7 +1229,13 @@ if st.session_state["nav"] == "Home":
                         status.update(label=f"Analysis completed in {latency:.2f}s", state="complete")
                         st.rerun()
 
+                    except NoCryDetectedError as exc:
+                        st.session_state["last_result"] = None
+                        status.update(label="Crying sound not detected", state="error")
+                        st.warning(str(exc))
+
                     except Exception as exc:
+                        st.session_state["last_result"] = None
                         status.update(label="Unable to process audio", state="error")
                         st.error(f"Audio notice: {exc}")
 
